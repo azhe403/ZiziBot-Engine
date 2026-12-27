@@ -6,6 +6,8 @@ ARG APP_VERSION=26.2.0.0
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS base
 WORKDIR /app
 RUN apk add --no-cache icu-data-full icu-libs
+# The alpine base image sets this to true, which overrides InvariantGlobalization in the csproj
+ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false
 EXPOSE 80
 EXPOSE 443
 
