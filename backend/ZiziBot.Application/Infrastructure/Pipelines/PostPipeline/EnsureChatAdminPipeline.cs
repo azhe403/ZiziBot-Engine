@@ -26,17 +26,19 @@ public class EnsureChatAdminPipeline<TRequest, TResponse>(
 
         serviceFacade.TelegramService.SetupResponse(botRequest);
 
+        var chatAdministrators = await serviceFacade.TelegramService.GetChatAdministrator();
+        logger.LogDebug("Admin count in ChatId: {ChatId} found {ChatAdministrators} item(s)", botRequest.ChatId, chatAdministrators.Count);
+
+        // An empty list means the administrators could not be read, so keep the stored ones
+        if (chatAdministrators.Count == 0)
+            return;
+
         var listChatAdmin = await dataFacade.MongoDb.ChatAdmin
             .Where(entity => entity.ChatId == botRequest.ChatIdentifier)
             .Where(entity => entity.Status == EventStatus.Complete)
             .ToListAsync(cancellationToken);
 
         dataFacade.MongoDb.ChatAdmin.RemoveRange(listChatAdmin);
-        await dataFacade.MongoDb.SaveChangesAsync(cancellationToken);
-
-        var chatAdministrators = await serviceFacade.TelegramService.GetChatAdministrator();
-        logger.LogDebug("Admin count in ChatId: {ChatId} found {ChatAdministrators} item(s)", botRequest.ChatId, chatAdministrators.Count);
-
         var chatAdminEntities = chatAdministrators.Select(admin => new ChatAdminEntity {
             ChatId = botRequest.ChatIdentifier,
             UserId = admin.User.Id,
