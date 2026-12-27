@@ -21,10 +21,16 @@ public class CheckPaymentOrderIdHandler(
             OrderId = request.OrderId,
         });
 
+        if (parsedDonationDto.IsProviderFailed)
+        {
+            return _response.BadRequest("Donation provider is unavailable, please try again later");
+        }
+
         var parsedDonationResponse = new ParsedDonationDto() {
             OrderId = parsedDonationDto.OrderId,
             Source = parsedDonationDto.Source,
             Subtotal = parsedDonationDto.Subtotal,
+            CendolCount = parsedDonationDto.CendolCount,
             Cendols = parsedDonationDto.Cendols,
             AdminFees = parsedDonationDto.AdminFees,
             PaymentMethod = parsedDonationDto.PaymentMethod,
