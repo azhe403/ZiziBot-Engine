@@ -1,6 +1,7 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using ZiziBot.Application.Infrastructure.Database.MongoDb;
@@ -15,7 +16,8 @@ public sealed class FetchRssUseCase(
     BotRepository botRepository,
     FeatureFlagRepository featureFlagRepository,
     RssRepository rssRepository,
-    ReadRssUseCase readRssUseCase
+    ReadRssUseCase readRssUseCase,
+    TelegramBotClientFactory telegramBotClientFactory
 )
 {
     public async Task<bool> Handle(long chatId, int? threadId, string rssUrl)
@@ -30,7 +32,7 @@ public sealed class FetchRssUseCase(
 
         try
         {
-            var botClient = new TelegramBotClient(botSettings.Token);
+            var botClient = telegramBotClientFactory.Create(botSettings.Token);
             var feed = await readRssUseCase.Handle(rssUrl);
 
             if (feed.Items.IsEmpty())
@@ -49,31 +51,9 @@ public sealed class FetchRssUseCase(
                     continue;
                 }
 
-                try
-                {
-                    sentMessage = await botClient.SendMessage(
-                        chatId: chatId,
-                        messageThreadId: threadId,
-                        text: latestArticle.Content,
-                        parseMode: ParseMode.Html,
-                        linkPreviewOptions: true
-                    );
-                }
-                catch (Exception exception)
-                {
-                    if (exception.Message.Contains("thread not found"))
-                    {
-                        logger.LogWarning(exception, "Trying send RSS without thread to ChatId: {ChatId}", chatId);
-                        sentMessage = await botClient.SendMessage(
-                            chatId: chatId,
-                            text: latestArticle.Content,
-                            parseMode: ParseMode.Html,
-                            linkPreviewOptions: true
-                        );
-                    }
-                }
-
-                mongoDbContext.RssHistory.Add(new RssHistoryEntity {
+                // Every save here is a single write, more than one needs a transaction which a standalone MongoDB server rejects.
+                // Saved before sending, so an article is never sent when it cannot be recorded.
+                var history = new RssHistoryEntity {
                     ChatId = chatId,
                     ThreadId = threadId,
                     RssUrl = rssUrl,
@@ -87,7 +67,27 @@ public sealed class FetchRssUseCase(
                     HistoryType = HistoryType.Success,
                     HistoryTypeName = nameof(HistoryType.Success),
                     TransactionId = trxId
-                });
+                };
+
+                mongoDbContext.RssHistory.Add(history);
+                await mongoDbContext.SaveChangesAsync();
+
+                try
+                {
+                    sentMessage = await SendArticle(botClient, chatId, threadId, latestArticle.Content);
+                }
+                catch (ApiRequestException)
+                {
+                    // Telegram rejected it, so it has to be sent again on the next run
+                    mongoDbContext.RssHistory.Remove(history);
+                    await mongoDbContext.SaveChangesAsync();
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    // Telegram may have received it, keep the history to not send it twice
+                    logger.LogWarning(exception, "Unknown delivery of RSS article to ChatId: {ChatId}. Url: {Url}", chatId, latestArticle.Link);
+                }
             }
 
             var rssSetting = await mongoDbContext.RssSetting
@@ -99,10 +99,14 @@ public sealed class FetchRssUseCase(
             if (rssSetting != null && sentMessage.MessageId > 0)
             {
                 rssSetting.LastSuccessDate = DateTime.UtcNow;
+                await mongoDbContext.SaveChangesAsync();
             }
         }
         catch (Exception exception)
         {
+            // Drop whatever failed to be saved, so it is not written along with the error below
+            mongoDbContext.ChangeTracker.Clear();
+
             var exceptionMessage = exception.InnerException?.Message ?? exception.Message;
 
             if (exception.IsIgnorable())
@@ -115,15 +119,16 @@ public sealed class FetchRssUseCase(
                     .ToListAsync();
 
 
-                findRssSetting.ForEach(rss =>
+                foreach (var rss in findRssSetting)
                 {
                     rss.Status = EventStatus.InProgress;
                     rss.LastErrorMessage = exceptionMessage;
                     rss.TransactionId = trxId;
+                    await mongoDbContext.SaveChangesAsync();
 
                     HangfireUtil.RemoveRecurringJob(rss.CronJobId);
                     logger.LogWarning("Removed RSS CronJob for ChatId: {ChatId}, Url: {Url}. Reason: {Message}", rss.ChatId, rss.RssUrl, exceptionMessage);
-                });
+                }
             }
             else
             {
@@ -148,5 +153,29 @@ public sealed class FetchRssUseCase(
         await mongoDbContext.SaveChangesAsync();
 
         return true;
+    }
+
+    private async Task<Message> SendArticle(ITelegramBotClient botClient, long chatId, int? threadId, string content)
+    {
+        try
+        {
+            return await botClient.SendMessage(
+                chatId: chatId,
+                messageThreadId: threadId,
+                text: content,
+                parseMode: ParseMode.Html,
+                linkPreviewOptions: true
+            );
+        }
+        catch (ApiRequestException exception) when (exception.Message.Contains("thread not found"))
+        {
+            logger.LogWarning(exception, "Trying send RSS without thread to ChatId: {ChatId}", chatId);
+            return await botClient.SendMessage(
+                chatId: chatId,
+                text: content,
+                parseMode: ParseMode.Html,
+                linkPreviewOptions: true
+            );
+        }
     }
 }
