@@ -21,6 +21,7 @@ public static class CortexExtension
         services.AddTransient(typeof(ITelegramPreProcessPipeline<,>), typeof(CheckAntispamPipeline<,>));
         services.AddTransient(typeof(ITelegramPreProcessPipeline<,>), typeof(CheckUsernamePipeline<,>));
         services.AddTransient(typeof(ITelegramPreProcessPipeline<,>), typeof(ActionResultPipeline<,>));
+        services.AddTransient(typeof(ITelegramPostProcessPipeline<,>), typeof(FindNotePipeline<,>));
         services.AddTransient(typeof(ITelegramPostProcessPipeline<,>), typeof(CheckAfkSessionPipeline<,>));
         services.AddTransient(typeof(ITelegramPostProcessPipeline<,>), typeof(EnsureChatAdminPipeline<,>));
         services.AddTransient(typeof(ITelegramPostProcessPipeline<,>), typeof(EnsureChatSettingPipeline<,>));
