@@ -93,6 +93,7 @@ public class MirrorPaymentRestService(
         parsedDonationDto.Cendols = cendolCount;
         parsedDonationDto.AdminFees = adminFees.Replace("Rp", "").Trim().Convert<int>();
         parsedDonationDto.Subtotal = subtotal.Replace("Rp", "").Trim().Convert<int>();
+        parsedDonationDto.CendolCount = parsedDonationDto.Subtotal / ValueConst.CENDOL_PRICE;
         parsedDonationDto.OrderDate = DateTime.ParseExact(orderDate ?? string.Empty, "dd MMMM yyyy, HH:mm", CultureInfo.InvariantCulture);
 
         parsedDonationDto.PaymentMethod = paymentMethod;
@@ -136,6 +137,7 @@ public class MirrorPaymentRestService(
         }
 
         parsedDonationDto.Subtotal = amount.Replace("Rp", "").Trim().Convert<int>();
+        parsedDonationDto.CendolCount = parsedDonationDto.Subtotal / ValueConst.CENDOL_PRICE;
         parsedDonationDto.OrderDate = DateTime.ParseExact($"{date} {time}", "dd-MM-yyyy HH:mm", CultureInfo.InvariantCulture);
         parsedDonationDto.IsValid = true;
         parsedDonationDto.Source = DonationSource.Saweria;
@@ -155,7 +157,8 @@ public class MirrorPaymentRestService(
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var data = await GetTrakteerApi().SetQueryParam("url", url, true).GetJsonAsync<TrakteerApiDto>(cancellationToken: linkedCts.Token);
 
-        data.IsValid = data.OrderId != null;
+        // Status is optional because a custom verification API may not return it
+        data.IsValid = data.OrderId != null && data.Status is (null or "success");
         data.PaymentUrl = url;
 
         var parsedDonation = new ParsedDonationDto
@@ -167,6 +170,7 @@ public class MirrorPaymentRestService(
             PaymentUrl = data.PaymentUrl,
             OrderDate = data.OrderDate,
             PaymentMethod = data.PaymentMethod,
+            CendolCount = data.CendolCount,
             Cendols = data.CendolCount.ToString(),
             AdminFees = data.AdminFees,
             Subtotal = data.Total,
@@ -200,6 +204,7 @@ public class MirrorPaymentRestService(
             PaymentUrl = data.PaymentUrl,
             OrderDate = data.OrderDate,
             PaymentMethod = null,
+            CendolCount = data.CendolCount,
             Cendols = data.CendolCount.ToString(),
             AdminFees = 0,
             Subtotal = data.Total,

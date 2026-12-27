@@ -74,6 +74,11 @@ public class SubmitPaymentBotRequestHandler(
         var paymentUrl = trakteerParsedDto.PaymentUrl;
         var donationSource = trakteerParsedDto.Source.ToString();
 
+        if (trakteerParsedDto.IsProviderFailed)
+        {
+            return await serviceFacade.TelegramService.EditMessageText("Layanan verifikasi donasi sedang bermasalah. Silakan coba lagi nanti.");
+        }
+
         if (orderId == null)
         {
             htmlMessage.BoldBr("Pembayaran gagal diverifikasi.")
