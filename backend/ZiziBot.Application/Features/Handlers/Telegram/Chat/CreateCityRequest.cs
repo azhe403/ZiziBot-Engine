@@ -10,7 +10,7 @@ public class AddCityBotRequest : BotRequestBase
     public string? CityName { get; set; }
 }
 
-internal class AddCityHandler(
+public class AddCityHandler(
     DataFacade dataFacade,
     ServiceFacade serviceFacade
 ) : IBotRequestHandler<AddCityBotRequest>
