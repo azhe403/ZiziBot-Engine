@@ -1,4 +1,7 @@
+using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Text;
 using CacheTower;
 using CacheTower.Providers.Memory;
@@ -41,6 +44,7 @@ public class FetchRssUseCaseTests : IAsyncLifetime
     private string _feedUrl = "";
     private int _articleCount = 1;
     private bool _failHistorySave;
+    private string _feedTitle = "Feed";
 
     public async ValueTask InitializeAsync()
     {
@@ -150,6 +154,174 @@ public class FetchRssUseCaseTests : IAsyncLifetime
         _telegram.Sent.Count.ShouldBe(1);
     }
 
+    // Telegram never received these, so the article is sent on the next run and the subscription keeps running
+    [Theory]
+    [InlineData(HttpRequestError.NameResolutionError, SocketError.HostNotFound)]
+    [InlineData(HttpRequestError.ConnectionError, SocketError.ConnectionRefused)]
+    [InlineData(HttpRequestError.SecureConnectionError, null)]
+    public async Task ArticleThatNeverReachedTelegram_IsSentOnNextRun(HttpRequestError error, SocketError? socketError)
+    {
+        _telegram.Fault = _ => HttpFailure(error, socketError);
+
+        await RunJob();
+
+        _telegram.Attempts.ShouldBe(1);
+        await using (var db = CreateDb())
+        {
+            (await db.RssHistory.CountAsync(TestContext.Current.CancellationToken)).ShouldBe(0);
+            (await db.RssSetting.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).Status.ShouldBe(EventStatus.Complete);
+        }
+
+        _telegram.Fault = _ => null;
+        await RunJob();
+
+        _telegram.Sent.Count.ShouldBe(1);
+    }
+
+    // Telegram may have received these, so the article must not be sent again
+    [Theory]
+    [InlineData(HttpRequestError.ConnectionError, SocketError.ConnectionReset)]
+    [InlineData(HttpRequestError.ResponseEnded, null)]
+    [InlineData(HttpRequestError.ConnectionError, null)]
+    public async Task ArticleThatMayHaveReachedTelegram_IsNotSentAgain(HttpRequestError error, SocketError? socketError)
+    {
+        _telegram.Fault = _ => HttpFailure(error, socketError);
+
+        await Ignoring(RunJob);
+        await Ignoring(RunJob);
+
+        _telegram.Attempts.ShouldBe(1);
+        _telegram.Sent.ShouldBeEmpty();
+
+        await using var db = CreateDb();
+        var history = await db.RssHistory.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        history.HistoryType.ShouldBe(HistoryType.Success);
+
+        var setting = await db.RssSetting.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        setting.Status.ShouldBe(EventStatus.Complete);
+    }
+
+    [Fact]
+    public async Task TimedOutArticle_IsNotSentAgain()
+    {
+        _telegram.Fault = _ => new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout");
+
+        await Ignoring(RunJob);
+        await Ignoring(RunJob);
+
+        _telegram.Attempts.ShouldBe(1);
+        _telegram.Sent.ShouldBeEmpty();
+    }
+
+    // Feed order is newest first, so article-2 is the first one processed
+    [Fact]
+    public async Task ArticleRejectedAsBadContent_IsSkipped_AndLaterArticleIsSent()
+    {
+        _articleCount = 2;
+        _telegram.Reply = body => body.Contains("article-2") ? "Bad Request: can't parse entities: Unsupported start tag" : null;
+
+        await RunJob();
+
+        _telegram.Attempts.ShouldBe(2);
+        _telegram.Sent.Count.ShouldBe(1);
+        _telegram.Sent[0].ShouldContain("article-1");
+
+        // Recorded as failed, so the next run does not try it again
+        await RunJob();
+        _telegram.Attempts.ShouldBe(2);
+
+        await using var db = CreateDb();
+        var history = await db.RssHistory.AsNoTracking().ToListAsync(TestContext.Current.CancellationToken);
+        history.Single(x => x.Url == "https://example.com/article-2").HistoryType.ShouldBe(HistoryType.Error);
+        history.Single(x => x.Url == "https://example.com/article-1").HistoryType.ShouldBe(HistoryType.Success);
+
+        var setting = await db.RssSetting.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        setting.Status.ShouldBe(EventStatus.Complete);
+    }
+
+    [Theory]
+    [InlineData("Too Many Requests")]
+    [InlineData("Internal Server Error")]
+    public async Task TemporaryRejection_StopsRun_AndSendsOnNextRun(string error)
+    {
+        _articleCount = 2;
+        _telegram.Reply = body => body.Contains("article-2") ? error : null;
+
+        await RunJob();
+
+        // Stopped at the failing article, so the article behind it is not sent before it
+        _telegram.Attempts.ShouldBe(1);
+        _telegram.Sent.ShouldBeEmpty();
+
+        await using (var db = CreateDb())
+        {
+            (await db.RssHistory.AsNoTracking().CountAsync(x => x.Url != null, TestContext.Current.CancellationToken)).ShouldBe(0);
+        }
+
+        _telegram.Reply = _ => null;
+        await RunJob();
+
+        _telegram.Sent.Count.ShouldBe(2);
+        _telegram.Sent[0].ShouldContain("article-2");
+    }
+
+    [Fact]
+    public async Task ChatProblem_DisablesSubscription_AndStopsRun()
+    {
+        _articleCount = 2;
+        _telegram.Reply = _ => "Bad Request: chat not found";
+
+        await RunJob();
+
+        _telegram.Attempts.ShouldBe(1);
+        _telegram.Sent.ShouldBeEmpty();
+
+        await using var db = CreateDb();
+        var setting = await db.RssSetting.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        setting.Status.ShouldBe(EventStatus.InProgress);
+    }
+
+    [Fact]
+    public async Task TooLongArticle_IsSentWithTitleAndLinkOnly()
+    {
+        // The feed title is the first line of the full message only, so the shortened message is short enough
+        _feedTitle = new string('F', 1500);
+
+        _telegram.Reply = body => body.Length > 1000 ? "Bad Request: message is too long" : null;
+
+        await RunJob();
+
+        // The full article is rejected, then the title and link are sent
+        _telegram.Attempts.ShouldBe(2);
+        _telegram.Sent.Count.ShouldBe(1);
+        _telegram.Sent[0].ShouldContain("Article 1");
+        _telegram.Sent[0].ShouldNotContain("FFFFFFFF");
+
+        await using var check = CreateDb();
+        var history = await check.RssHistory.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        history.HistoryType.ShouldBe(HistoryType.Success);
+    }
+
+    [Fact]
+    public async Task TooLongArticle_WhoseShortVersionIsAlsoRejected_IsSkipped()
+    {
+        _articleCount = 2;
+        _telegram.Reply = body => body.Contains("article-2") ? "Bad Request: message is too long" : null;
+
+        await RunJob();
+
+        // article-2 in full, article-2 shortened, then article-1
+        _telegram.Attempts.ShouldBe(3);
+        _telegram.Sent.Count.ShouldBe(1);
+        _telegram.Sent[0].ShouldContain("article-1");
+
+        await RunJob();
+        _telegram.Attempts.ShouldBe(3);
+    }
+
+    private static HttpRequestException HttpFailure(HttpRequestError error, SocketError? socketError) =>
+        new(error, "Transport failure", socketError is { } code ? new SocketException((int)code) : new IOException("Transport failure"));
+
     [Fact]
     public async Task UnreachableChat_DisablesSubscriptionAndRecordsOnlyTheError()
     {
@@ -227,7 +399,7 @@ public class FetchRssUseCaseTests : IAsyncLifetime
 
             var items = Enumerable.Range(1, _articleCount).Reverse().Select(i =>
                 $"<item><title>Article {i}</title><link>https://example.com/article-{i}</link><description>Text</description><pubDate>Sun, 27 Dec 2026 10:00:00 GMT</pubDate></item>");
-            var xml = $"""<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Feed</title><link>https://example.com</link><description>d</description>{string.Concat(items)}</channel></rss>""";
+            var xml = $"""<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>{_feedTitle}</title><link>https://example.com</link><description>d</description>{string.Concat(items)}</channel></rss>""";
 
             context.Response.ContentType = "application/rss+xml";
             await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(xml));
@@ -293,22 +465,40 @@ public class FetchRssUseCaseTests : IAsyncLifetime
     private sealed class FakeTelegram : HttpMessageHandler
     {
         public List<string> Sent { get; } = [];
+        public int Attempts { get; private set; }
         public Func<string, string?> Reply { get; set; } = _ => null;
+
+        // Thrown by the transport instead of answering, like a timeout or a failed connection
+        public Func<string, Exception?> Fault { get; set; } = _ => null;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            Attempts++;
+
+            if (Fault(body) is { } fault)
+                throw fault;
+
             var error = Reply(body);
 
             if (error == null)
                 Sent.Add(body);
 
-            return new HttpResponseMessage(error == null ? HttpStatusCode.OK : HttpStatusCode.BadRequest)
+            var errorCode = ErrorCodeOf(error);
+
+            return new HttpResponseMessage(error == null ? HttpStatusCode.OK : (HttpStatusCode)errorCode)
             {
                 Content = new StringContent(error == null
                     ? $$"""{"result":{"chat":{"id":{{ChatId}},"type":"supergroup"},"message_id":{{Sent.Count}},"date":1},"ok":true}"""
-                    : $$"""{"ok":false,"error_code":400,"description":"{{error}}"}""", Encoding.UTF8, "application/json")
+                    : $$"""{"ok":false,"error_code":{{errorCode}},"description":"{{error}}"}""", Encoding.UTF8, "application/json")
             };
         }
+
+        // Same codes as the real API: rate limits are 429, server problems are 5xx, rejected content is 400
+        private static int ErrorCodeOf(string? error) =>
+            error == null ? 200
+            : error.StartsWith("Too Many Requests") ? 429
+            : error.StartsWith("Internal Server Error") ? 500
+            : 400;
     }
 }

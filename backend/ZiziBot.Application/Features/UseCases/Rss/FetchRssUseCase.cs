@@ -1,9 +1,13 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
 using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
+using ZiziBot.Application.Common.Types;
 using ZiziBot.Application.Infrastructure.Database.MongoDb;
 using ZiziBot.Application.Infrastructure.Database.MongoDb.Entities;
 using ZiziBot.Application.Features.Hangfire;
@@ -74,14 +78,43 @@ public sealed class FetchRssUseCase(
 
                 try
                 {
-                    sentMessage = await SendArticle(botClient, chatId, threadId, latestArticle.Content);
+                    sentMessage = await SendArticleOrShortened(botClient, chatId, threadId, latestArticle);
+                }
+                catch (ApiRequestException exception) when (IsArticleRejection(exception))
+                {
+                    // Telegram rejected the article itself, sending it again would fail the same way.
+                    // Recorded as failed, so it is skipped and the next article is still sent.
+                    logger.LogWarning("Telegram rejected RSS article to ChatId: {ChatId}. Url: {Url}. Skipped. Reason: {Message}",
+                        chatId, latestArticle.Link, exception.Message);
+
+                    MarkAsFailed(history, exception);
+                    await mongoDbContext.SaveChangesAsync();
+                    continue;
                 }
                 catch (ApiRequestException)
                 {
-                    // Telegram rejected it, so it has to be sent again on the next run
+                    // Temporary or chat problem, so it has to be sent again on the next run
                     mongoDbContext.RssHistory.Remove(history);
                     await mongoDbContext.SaveChangesAsync();
                     throw;
+                }
+                catch (RequestException exception) when (IsTemporaryStatus(exception.HttpStatusCode))
+                {
+                    // Same as a temporary Telegram error, only the response had no Telegram error body
+                    mongoDbContext.RssHistory.Remove(history);
+                    await mongoDbContext.SaveChangesAsync();
+                    throw;
+                }
+                catch (Exception exception) when (NeverReachedTelegram(exception))
+                {
+                    // The request never left this machine, so the article has to be sent again on the next run.
+                    // Stop here, so the following articles do not get sent before this one.
+                    logger.LogWarning("Could not reach Telegram to send RSS article to ChatId: {ChatId}. Url: {Url}. Retry on next run. Reason: {Message}",
+                        chatId, latestArticle.Link, exception.InnerException?.Message ?? exception.Message);
+
+                    mongoDbContext.RssHistory.Remove(history);
+                    await mongoDbContext.SaveChangesAsync();
+                    break;
                 }
                 catch (Exception exception)
                 {
@@ -153,6 +186,74 @@ public sealed class FetchRssUseCase(
         await mongoDbContext.SaveChangesAsync();
 
         return true;
+    }
+
+    // Only failures before the request is written prove non-delivery.
+    // A timeout, a reset connection or an unreadable response is ambiguous, Telegram may have received the article.
+    private static bool NeverReachedTelegram(Exception exception)
+    {
+        for (var current = exception; current != null; current = current.InnerException)
+        {
+            if (current is not HttpRequestException httpException)
+                continue;
+
+            return httpException.HttpRequestError switch {
+                HttpRequestError.NameResolutionError => true,
+                HttpRequestError.SecureConnectionError => true,
+                HttpRequestError.ConnectionError => httpException.InnerException is SocketException {
+                    SocketErrorCode: SocketError.ConnectionRefused or SocketError.HostNotFound or SocketError.TryAgain
+                        or SocketError.HostUnreachable or SocketError.NetworkUnreachable
+                },
+                _ => false
+            };
+        }
+
+        return false;
+    }
+
+    // 400 errors that come from the article content, the same article gets the same error every time
+    private static readonly string[] ArticleProblems = [
+        "can't parse entities",
+        "message is too long",
+        "message text is empty",
+        "unsupported start tag",
+        "can't find end tag",
+        "unexpected end tag"
+    ];
+
+    private static bool IsArticleRejection(ApiRequestException exception) =>
+        exception.ErrorCode == 400 && ArticleProblems.Any(problem => exception.Message.Contains(problem, StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsTooLong(ApiRequestException exception) =>
+        exception.ErrorCode == 400 && exception.Message.Contains("message is too long", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsTemporaryStatus(HttpStatusCode? statusCode) =>
+        statusCode is HttpStatusCode.TooManyRequests || (int)(statusCode ?? 0) >= 500;
+
+    // Status stays Complete, so GetLastRssArticle still finds the row and the article is not tried again
+    private static void MarkAsFailed(RssHistoryEntity history, Exception exception)
+    {
+        history.HistoryType = HistoryType.Error;
+        history.HistoryTypeName = nameof(HistoryType.Error);
+        history.Exception = exception.GetType().Name;
+        history.ErrorMessage = exception.Message;
+        history.UpdatedDate = DateTime.UtcNow;
+    }
+
+    private async Task<Message> SendArticleOrShortened(ITelegramBotClient botClient, long chatId, int? threadId, ReadRssItem article)
+    {
+        try
+        {
+            return await SendArticle(botClient, chatId, threadId, article.Content);
+        }
+        catch (ApiRequestException exception) when (IsTooLong(exception))
+        {
+            // Too long for Telegram, so only the title and link are sent, the same way the article is linked in the full message
+            logger.LogWarning("RSS article is too long for ChatId: {ChatId}. Url: {Url}. Sending title and link only", chatId, article.Link);
+
+            var shortContent = HtmlMessage.Empty.Url(article.Link, (article.Title ?? article.Link).Trim()).ToString();
+            return await SendArticle(botClient, chatId, threadId, shortContent);
+        }
     }
 
     private async Task<Message> SendArticle(ITelegramBotClient botClient, long chatId, int? threadId, string content)
