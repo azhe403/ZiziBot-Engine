@@ -21,4 +21,8 @@
   <!--    </AssemblyAttribute>-->
   <!--  </ItemGroup>-->
   <!--  &lt;!&ndash; Store Build Date &ndash;&gt;-->
+  <!-- Runtime data: keep it out of the project items so dotnet watch ignores it -->
+  <PropertyGroup>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Storage/**</DefaultItemExcludes>
+  </PropertyGroup>
 </Project>
