@@ -206,7 +206,10 @@ public class CacheService(
             },
             options: new FusionCacheEntryOptions
             {
-                Duration = expireAfterSpan
+                // Refresh once stale; the old value is only reused (until expiry) when refreshing fails.
+                Duration = staleAfterSpan < expireAfterSpan ? staleAfterSpan : expireAfterSpan,
+                IsFailSafeEnabled = true,
+                FailSafeMaxDuration = expireAfterSpan
             }
         );
     }
