@@ -24,13 +24,22 @@ public class ActionResultPipeline<TRequest, TResponse>(
         {
             await ApplyActionsAsync(botRequest, actions, htmlMessage);
 
-            return PreProcessResult<TResponse>.Stop();
+            return StopWithEmptyResponse();
         }
         catch (Exception exception)
         {
             logger.LogError(exception, "Error on Action Result pipeline");
-            return PreProcessResult<TResponse>.Stop();
+            return StopWithEmptyResponse();
         }
+    }
+
+    // Stop() without a response makes PreProcessPipeline return null to the caller.
+    private static PreProcessResult<TResponse> StopWithEmptyResponse()
+    {
+        if (typeof(TResponse) == typeof(BotResponseBase))
+            return PreProcessResult<TResponse>.Stop((TResponse)(object)new BotResponseBase());
+
+        return PreProcessResult<TResponse>.Stop();
     }
 
     private static bool ShouldSkip(BotRequestBase botRequest)
