@@ -37,7 +37,7 @@ public class PrepareConsoleHandler(
 
         var engineConfig = await dataFacade.AppSetting.GetRequiredConfigSectionAsync<EngineConfig>();
         if (engineConfig.ConsoleUrl.IsNullOrWhiteSpace())
-            await serviceFacade.TelegramService.SendMessageText("Maaf fitur ini belum dipersiapkan");
+            return await serviceFacade.TelegramService.SendMessageText("Maaf fitur ini belum dipersiapkan");
 
         var sessionId = Guid.NewGuid().ToString();
         var webUrl = engineConfig.ConsoleUrl.SetQueryParam("session_id", sessionId).ToString();
@@ -45,9 +45,13 @@ public class PrepareConsoleHandler(
         var replyMarkup = InlineKeyboardMarkup.Empty();
         var htmlMessage = HtmlMessage.Empty
             .BoldBr("🎛 ZiziBot Console")
-            .TextBr("Buka Console untuk mengelola pengaturan, catatan dan lain-lain.")
-            .TextBr($"OTP: {otp}")
-            .Br();
+            .TextBr("Buka Console untuk mengelola pengaturan, catatan dan lain-lain.");
+
+        // The OTP is only persisted for private chats, so it is only shown there.
+        if (request.IsPrivateChat)
+            htmlMessage.TextBr($"OTP: {otp}");
+
+        htmlMessage.Br();
 
         if (webUrl.Contains("localhost"))
         {
