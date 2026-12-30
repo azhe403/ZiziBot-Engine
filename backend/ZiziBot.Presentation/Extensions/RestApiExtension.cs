@@ -156,7 +156,7 @@ public static class RestApiExtension
     {
         if (errorMessage.Contains("could not be converted"))
         {
-            var match = Regex.Match(errorMessage, @"to System\.(\w+)");
+            var match = Regex.Match(errorMessage, @"to System\.(\w+)", RegexOptions.None, TimeSpan.FromMilliseconds(100));
             var type = match.Success ? match.Groups[1].Value : "the correct format";
 
             return $"The value for '{fieldName}' is not valid. Expected a valid {type}";
