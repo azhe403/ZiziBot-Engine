@@ -1,6 +1,4 @@
 ﻿using Hangfire;
-using Microsoft.EntityFrameworkCore;
-using Serilog;
 using ZiziBot.Application.Infrastructure.Database.MongoDb.Entities;
 
 namespace ZiziBot.Application.Features.UseCases.Chat;
@@ -32,16 +30,6 @@ public class CreateChatActivityUseCase(
             TransactionId = request.TransactionId,
             MessageId = request.MessageId
         });
-
-        var oldActivity = await dataFacade.MongoDb.ChatActivity
-            .Where(x => x.CreatedDate <= DateTime.UtcNow.AddMonths(-2))
-            .ToListAsync();
-
-        if (oldActivity.Count != 0)
-        {
-            Log.Information("Delete Chat Activity Count: {Count} in 2 months", oldActivity.Count);
-            dataFacade.MongoDb.ChatActivity.RemoveRange(oldActivity);
-        }
 
         await dataFacade.MongoDb.SaveChangesAsync();
 
