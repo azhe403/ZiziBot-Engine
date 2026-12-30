@@ -206,12 +206,24 @@ public class CacheService(
             },
             options: new FusionCacheEntryOptions
             {
-                // Refresh once stale; the old value is only reused (until expiry) when refreshing fails.
-                Duration = staleAfterSpan < expireAfterSpan ? staleAfterSpan : expireAfterSpan,
+                // Entries live until expireAfter. Once past staleAfter, the next read gets the cached value
+                // immediately while a refresh runs in the background (same semantics as CacheTower).
+                Duration = expireAfterSpan,
+                EagerRefreshThreshold = GetEagerRefreshThreshold(staleAfterSpan, expireAfterSpan),
                 IsFailSafeEnabled = true,
                 FailSafeMaxDuration = expireAfterSpan
             }
         );
+    }
+
+    private static float GetEagerRefreshThreshold(TimeSpan staleAfterSpan, TimeSpan expireAfterSpan)
+    {
+        if (expireAfterSpan <= TimeSpan.Zero)
+            return 1f;
+
+        var ratio = staleAfterSpan.TotalSeconds / expireAfterSpan.TotalSeconds;
+
+        return (float)Math.Clamp(ratio, 0d, 1d);
     }
 
     private async Task<T> GetOrSetWithCacheTowerAsync<T>(

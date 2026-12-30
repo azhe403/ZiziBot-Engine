@@ -1,4 +1,6 @@
-﻿using Microsoft.Extensions.Logging.Abstractions;
+﻿using System.Diagnostics;
+using System.Threading;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
 using ZiggyCreatures.Caching.Fusion;
@@ -49,7 +51,34 @@ public class CacheServiceTests(CacheService cacheService)
 
         await Task.Delay(TimeSpan.FromSeconds(1.5), TestContext.Current.CancellationToken);
 
-        (await Read()).ShouldBe(2);
+        // The stale value is served while the refresh runs in the background.
+        (await Read()).ShouldBe(1);
+
+        var refreshed = await WaitForValueAsync(Read, expected: 2);
+        refreshed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task DoesNotBlockCallersWhileRefreshingStaleValue()
+    {
+        var service = CreateFusionCacheService();
+        var calls = 0;
+        Task<int> Read() => service.GetOrSetAsync("stale-nonblocking", async () =>
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+            return Interlocked.Increment(ref calls);
+        }, staleAfter: "1s", expireAfter: "1h");
+
+        (await Read()).ShouldBe(1);
+
+        await Task.Delay(TimeSpan.FromSeconds(1.2), TestContext.Current.CancellationToken);
+
+        var stopwatch = Stopwatch.StartNew();
+        var value = await Read();
+        stopwatch.Stop();
+
+        value.ShouldBe(1);
+        stopwatch.Elapsed.ShouldBeLessThan(TimeSpan.FromMilliseconds(250));
     }
 
     [Fact]
@@ -71,6 +100,19 @@ public class CacheServiceTests(CacheService cacheService)
         await Task.Delay(TimeSpan.FromSeconds(1.5), TestContext.Current.CancellationToken);
 
         (await Read()).ShouldBe("value");
+    }
+
+    private static async Task<bool> WaitForValueAsync(Func<Task<int>> read, int expected)
+    {
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            if (await read() == expected)
+                return true;
+
+            await Task.Delay(TimeSpan.FromMilliseconds(50));
+        }
+
+        return false;
     }
 
     private static CacheService CreateFusionCacheService() => new(
