@@ -15,6 +15,7 @@ public class AntiSpamService(
 )
 {
     private const string DEFAULT_STALE_TIME = "10m";
+    private static readonly TimeSpan EXTERNAL_API_TIMEOUT = TimeSpan.FromSeconds(5);
 
     public async Task<AntiSpamDto> CheckSpamAsync(long chatId, long userId)
     {
@@ -70,7 +71,9 @@ public class AntiSpamService(
                 try
                 {
                     var url = UrlConst.ANTISPAM_COMBOT_API.SetQueryParam("userId", userId);
-                    var antispamApiDto = await url.AllowAnyHttpStatus().GetJsonAsync<CombotAntispamApiDto>();
+                    var antispamApiDto = await url.AllowAnyHttpStatus()
+                        .WithTimeout(EXTERNAL_API_TIMEOUT)
+                        .GetJsonAsync<CombotAntispamApiDto>();
 
                     logger.LogDebug("Combot AntiSpam for {UserId}: {@Dto}", userId, antispamApiDto);
                     antiSpamDto.IsBanCasFed = antispamApiDto.IsBanned;
@@ -107,6 +110,7 @@ public class AntiSpamService(
 
                     var spamwatchDto = await url.AllowAnyHttpStatus()
                         .WithOAuthBearerToken(apiKey)
+                        .WithTimeout(EXTERNAL_API_TIMEOUT)
                         .GetJsonAsync<SpamwatchDto>();
 
                     spamwatchResult.IsBanned = spamwatchDto.Code == (int)HttpStatusCode.OK;
