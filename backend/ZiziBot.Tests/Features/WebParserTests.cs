@@ -40,9 +40,9 @@ public class WebParserTests
     [InlineData("https://www.google.com/xxxxx")]
     public async Task TryFixRssUrl_Negative_Test(string url)
     {
-        var exception = await Should.ThrowAsync<Exception>(() => url.DetectRss());
+        var exception = await Should.ThrowAsync<Exception>(() => url.DetectRss(throwIfError: true));
 
         exception.ShouldNotBeNull();
-        exception.Message.ShouldBe("Unable to detect rss");
+        exception.Message.ShouldStartWith("Unable to detect rss Url");
     }
 }

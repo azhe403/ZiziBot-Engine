@@ -63,6 +63,14 @@ public class RegisterRssJobAllUseCase(
                 rss.CronJobId = jobId;
                 rss.TransactionId = transactionId;
             }
+            catch (Exception e) when (e.IsTransientRssError())
+            {
+                // Keep the subscription active; the hourly RssRefresh job retries it on the next run.
+                rss.LastErrorMessage = e.Message;
+
+                logger.LogWarning(e, "Transient error registering RSS Job, will retry on next run. RssUrl: {RssUrl}, ChatId: {ChatId}, ThreadId: {ThreadId}. Message: {Message}",
+                    rssUrl, rss.ChatId, rss.ThreadId, e.Message);
+            }
             catch (Exception e)
             {
                 rss.Status = EventStatus.Inactive;

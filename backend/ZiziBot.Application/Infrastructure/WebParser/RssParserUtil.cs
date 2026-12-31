@@ -4,9 +4,17 @@ using Octokit;
 using Serilog;
 using ZiziBot.Application.Common.Constants;
 using ZiziBot.Application.Common.Utils;
+using System.Net;
 using Feed = CodeHollow.FeedReader.Feed;
 
 namespace ZiziBot.Application.Infrastructure.WebParser;
+
+public class RssDetectionException(string message, Exception? innerException, bool isTransient)
+    : Exception(message, innerException)
+{
+    /// <summary>True when the last detection attempt failed for a reason that may clear up on its own (network, timeout, 429, 5xx).</summary>
+    public bool IsTransient { get; } = isTransient;
+}
 
 public static class RssParserUtil
 {
@@ -30,53 +38,75 @@ public static class RssParserUtil
         }
     }
 
+    private const int DetectRssMaxAttempt = 3;
+    private static readonly HttpClient RssCandidateHttp = new(new HttpClientHandler
+    {
+        AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(30)
+    };
+    private static readonly TimeSpan DetectRssRetryDelay = TimeSpan.FromSeconds(2);
+
     public static async Task<string> DetectRss(this string rssUrl, int attempt = 1, bool throwIfError = false)
     {
         try
         {
             var fixedUrl = rssUrl.TrimEnd("/");
 
-            while (true)
+            // Each candidate is fetched from its URL, and a match returns the URL it was built from.
+            // The first candidate is fetched as given but returned trimmed, as before.
+            var candidates = new List<(string Fetch, string Result)> { (rssUrl, fixedUrl) };
+
+            if ((rssUrl.IsGithubReleaseUrl() || rssUrl.IsGithubCommitsUrl()) && !fixedUrl.EndsWith(".atom"))
+                candidates.Add(($"{fixedUrl}.atom", $"{fixedUrl}.atom"));  // AppendPathSegment(".atom") yields "releases/.atom", which GitHub answers with 404
+
+            if (!rssUrl.EndsWith("/feed"))
+                candidates.Add((rssUrl.AppendPathSegment("feed"), rssUrl.AppendPathSegment("feed")));
+
+            if (!rssUrl.EndsWith("/rss"))
+                candidates.Add((rssUrl.AppendPathSegment("rss"), rssUrl.AppendPathSegment("rss")));
+
+            Exception? lastError = null;
+            var lastAttemptTransient = false;
+
+            for (var current = attempt; current <= DetectRssMaxAttempt; current++)
             {
-                const int maxAttempt = 3;
+                if (current > attempt)
+                    await Task.Delay(DetectRssRetryDelay * (current - 1));
 
-                if (attempt > maxAttempt)
-                    throw new Exception($"Unable to detect rss Url: {rssUrl}");
+                var retryable = false;
+                lastAttemptTransient = false;
 
-                var readRss = await rssUrl.ReadRssAsync();
-                if (!readRss.Items.IsEmpty())
-                    return fixedUrl;
-
-                if ((rssUrl.IsGithubReleaseUrl() || rssUrl.IsGithubCommitsUrl()) && !fixedUrl.EndsWith(".atom"))
+                foreach (var (fetchUrl, resultUrl) in candidates)
                 {
-                    fixedUrl = rssUrl.AppendPathSegment(".atom");
-                    var read = await fixedUrl.ReadRssAsync();
-                    if (!read.Items.IsEmpty())
-                        return fixedUrl;
+                    try
+                    {
+                        var read = await ReadRssCandidateAsync(fetchUrl);
+                        if (!read.Items.IsEmpty())
+                            return resultUrl;
+
+                        retryable = true;
+                    }
+                    catch (Exception e)
+                    {
+                        lastError = e;
+                        var transient = e.IsTransientRssError();
+                        lastAttemptTransient |= transient;
+                        retryable |= transient;
+
+                        if (transient)
+                            Logger.Warning(e, "Transient error reading RSS candidate: {Candidate}. Message: {Message}", fetchUrl, e.Message);
+                        else
+                            Logger.Debug(e, "Could not read RSS candidate: {Candidate}. Message: {Message}", fetchUrl, e.Message);
+                    }
                 }
 
-                if (!rssUrl.EndsWith("/feed"))
-                {
-                    fixedUrl = rssUrl.AppendPathSegment("feed");
-                    var read = await fixedUrl.ReadRssAsync();
-                    if (!read.Items.IsEmpty())
-                        return fixedUrl;
-                }
-
-                if (!rssUrl.EndsWith("/rss"))
-                {
-                    fixedUrl = rssUrl.AppendPathSegment("rss");
-                    var read = await fixedUrl.ReadRssAsync();
-                    if (!read.Items.IsEmpty())
-                        return fixedUrl;
-                }
-
-                var urlParse = rssUrl.UrlParse();
-                var urlParseScheme = urlParse.Scheme + "://" + urlParse.Host;
-
-                fixedUrl = urlParseScheme;
-                attempt += 1;
+                if (!retryable)
+                    break;
             }
+
+            throw new RssDetectionException($"Unable to detect rss Url: {rssUrl}", lastError, lastAttemptTransient);
         }
         catch (Exception e)
         {
@@ -87,6 +117,39 @@ public static class RssParserUtil
 
             return rssUrl;
         }
+    }
+
+    /// <summary>
+    /// Fetches a candidate feed URL. Unlike FeedReader.ReadAsync, a non-success HTTP status is surfaced as
+    /// HttpRequestException (with its status code) instead of being parsed as XML and failing with XmlException.
+    /// </summary>
+    private static async Task<Feed> ReadRssCandidateAsync(string url)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.UserAgent.ParseAdd(Env.COMMON_UA);
+
+        using var response = await RssCandidateHttp.SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Response status code {(int)response.StatusCode} for {url}", null, response.StatusCode);
+
+        return FeedReader.ReadFromString(body);
+    }
+
+    public static bool IsTransientRssError(this Exception e)
+    {
+        return e switch
+        {
+            RssDetectionException detection => detection.IsTransient,
+            HttpRequestException http => http.StatusCode is null
+                                         || http.StatusCode == HttpStatusCode.TooManyRequests
+                                         || (int)http.StatusCode >= 500,
+            TimeoutException => true,
+            TaskCanceledException => true,
+            IOException => true,
+            _ => false
+        };
     }
 
     public static bool IsGithubReleaseUrl(this string url)
