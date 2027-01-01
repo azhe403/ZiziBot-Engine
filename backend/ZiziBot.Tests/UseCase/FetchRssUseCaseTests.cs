@@ -45,6 +45,7 @@ public class FetchRssUseCaseTests : IAsyncLifetime
     private int _articleCount = 1;
     private bool _failHistorySave;
     private string _feedTitle = "Feed";
+    private Func<Task>? _beforeHistorySave;
 
     public async ValueTask InitializeAsync()
     {
@@ -319,6 +320,82 @@ public class FetchRssUseCaseTests : IAsyncLifetime
         _telegram.Attempts.ShouldBe(3);
     }
 
+    [Fact]
+    public async Task DuplicateSubscriptions_DeliverEachArticleOnce()
+    {
+        _articleCount = 3;
+        await AddDuplicateSubscription();
+
+        // One run for each subscription
+        await RunJob();
+        await RunJob();
+
+        _telegram.Sent.Count.ShouldBe(3);
+        await ShouldKeepBothSubscriptionsActive();
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task DuplicateSubscriptions_RunningAtTheSameTime_DeliverEachArticleOnce(int articleCount)
+    {
+        _articleCount = articleCount;
+        await AddDuplicateSubscription();
+
+        // Both jobs found the first article unsent, before either of them records it
+        HoldFirstHistorySaves(jobs: 2);
+        await Task.WhenAll(RunJob(), RunJob());
+
+        _telegram.Sent.Count.ShouldBe(articleCount);
+
+        await using (var db = CreateDb())
+        {
+            var history = await db.RssHistory.AsNoTracking().ToListAsync(TestContext.Current.CancellationToken);
+            history.Count.ShouldBe(articleCount);
+            history.ShouldAllBe(x => x.HistoryType == HistoryType.Success);
+        }
+
+        await ShouldKeepBothSubscriptionsActive();
+    }
+
+    [Fact]
+    public async Task OtherThread_StillGetsTheArticle()
+    {
+        HoldFirstHistorySaves(jobs: 2);
+        await Task.WhenAll(RunJob(threadId: 5), RunJob(threadId: 6));
+
+        _telegram.Sent.Count.ShouldBe(2);
+    }
+
+    private async Task AddDuplicateSubscription()
+    {
+        await using var db = CreateDb();
+        db.RssSetting.Add(new RssSettingEntity { Id = ObjectId.GenerateNewId(), ChatId = ChatId, ThreadId = 0, RssUrl = _feedUrl, Status = EventStatus.Complete });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+    }
+
+    private async Task ShouldKeepBothSubscriptionsActive()
+    {
+        await using var db = CreateDb();
+        var settings = await db.RssSetting.AsNoTracking().ToListAsync(TestContext.Current.CancellationToken);
+        settings.Count.ShouldBe(2);
+        settings.ShouldAllBe(x => x.Status == EventStatus.Complete);
+    }
+
+    private void HoldFirstHistorySaves(int jobs)
+    {
+        var arrived = 0;
+        var allArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        _beforeHistorySave = () =>
+        {
+            if (Interlocked.Increment(ref arrived) == jobs)
+                allArrived.SetResult();
+
+            return allArrived.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        };
+    }
+
     private static HttpRequestException HttpFailure(HttpRequestError error, SocketError? socketError) =>
         new(error, "Transport failure", socketError is { } code ? new SocketException((int)code) : new IOException("Transport failure"));
 
@@ -374,7 +451,7 @@ public class FetchRssUseCaseTests : IAsyncLifetime
         }
     }
 
-    private TestDbContext CreateDb() => new(_dbName, () => _failHistorySave);
+    private TestDbContext CreateDb() => new(_dbName, () => _failHistorySave, () => _beforeHistorySave?.Invoke() ?? Task.CompletedTask);
 
     private static int GetFreePort()
     {
@@ -407,14 +484,18 @@ public class FetchRssUseCaseTests : IAsyncLifetime
         }
     }
 
-    private sealed class TestDbContext(string dbName, Func<bool> failHistorySave) : MongoDbContext
+    private sealed class TestDbContext(string dbName, Func<bool> failHistorySave, Func<Task> beforeHistorySave) : MongoDbContext
     {
         protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
         {
             if (string.IsNullOrEmpty(MongoServer))
                 optionsBuilder.UseInMemoryDatabase(dbName).ConfigureWarnings(x => x.Ignore(InMemoryEventId.TransactionIgnoredWarning));
             else
-                optionsBuilder.UseMongoDB(MongoServer, dbName);
+            {
+                // Every test uses its own database, which EF counts as one more service provider
+                optionsBuilder.UseMongoDB(MongoServer, dbName)
+                    .ConfigureWarnings(x => x.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
+            }
         }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -431,7 +512,7 @@ public class FetchRssUseCaseTests : IAsyncLifetime
             modelBuilder.Entity<RssHistoryEntity>().Property(x => x.Id).HasValueGenerator<ObjectIdGenerator>();
         }
 
-        public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+        public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
         {
             var changes = ChangeTracker.Entries().Where(x => x.State is EntityState.Added or EntityState.Modified or EntityState.Deleted).ToList();
 
@@ -442,7 +523,10 @@ public class FetchRssUseCaseTests : IAsyncLifetime
             if (string.IsNullOrEmpty(MongoServer) && changes.Count > 1)
                 throw new NotSupportedException("Standalone servers do not support transactions.");
 
-            return base.SaveChangesAsync(cancellationToken);
+            if (changes.Any(x => x is { State: EntityState.Added, Entity: RssHistoryEntity }))
+                await beforeHistorySave();
+
+            return await base.SaveChangesAsync(cancellationToken);
         }
     }
 
@@ -482,7 +566,10 @@ public class FetchRssUseCaseTests : IAsyncLifetime
             var error = Reply(body);
 
             if (error == null)
-                Sent.Add(body);
+            {
+                lock (Sent)
+                    Sent.Add(body);
+            }
 
             var errorCode = ErrorCodeOf(error);
 

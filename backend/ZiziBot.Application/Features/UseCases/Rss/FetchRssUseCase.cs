@@ -1,8 +1,11 @@
 ﻿using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using MongoDB.Bson;
 using Telegram.Bot;
 using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
@@ -58,6 +61,8 @@ public sealed class FetchRssUseCase(
                 // Every save here is a single write, more than one needs a transaction which a standalone MongoDB server rejects.
                 // Saved before sending, so an article is never sent when it cannot be recorded.
                 var history = new RssHistoryEntity {
+                    // Same id for the same article in a chat and thread, so only one job can record and send it
+                    Id = ArticleClaimId(chatId, threadId, latestArticle.Link),
                     ChatId = chatId,
                     ThreadId = threadId,
                     RssUrl = rssUrl,
@@ -73,8 +78,12 @@ public sealed class FetchRssUseCase(
                     TransactionId = trxId
                 };
 
-                mongoDbContext.RssHistory.Add(history);
-                await mongoDbContext.SaveChangesAsync();
+                // Another subscription to this feed can be running now, and stops this run from sending the following articles before it
+                if (!await TryClaimArticle(history))
+                {
+                    logger.LogDebug("Article for ChatId: {ChatId} is being sent by another job: {Url}", chatId, latestArticle.Link);
+                    break;
+                }
 
                 try
                 {
@@ -186,6 +195,35 @@ public sealed class FetchRssUseCase(
         await mongoDbContext.SaveChangesAsync();
 
         return true;
+    }
+
+    // The unique index on _id makes the insert atomic, which also holds on a standalone MongoDB server
+    private async Task<bool> TryClaimArticle(RssHistoryEntity history)
+    {
+        mongoDbContext.RssHistory.Add(history);
+
+        try
+        {
+            await mongoDbContext.SaveChangesAsync();
+            return true;
+        }
+        catch (Exception)
+        {
+            mongoDbContext.Entry(history).State = EntityState.Detached;
+
+            // Any other failure than an already recorded article is an error
+            if (!await mongoDbContext.RssHistory.AsNoTracking().AnyAsync(x => x.Id == history.Id))
+                throw;
+
+            return false;
+        }
+    }
+
+    private static ObjectId ArticleClaimId(long chatId, int? threadId, string articleUrl)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{chatId}|{threadId ?? 0}|{articleUrl}"));
+
+        return new ObjectId(hash[..12]);
     }
 
     // Only failures before the request is written prove non-delivery.
