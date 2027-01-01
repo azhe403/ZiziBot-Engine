@@ -24,7 +24,8 @@ public static class TimeUtil
     {
         var dateNow = DateTime.UtcNow;
         var span = dateNow - dateTime;
-        var delay = span.ToString(@"s\,fff");
+        // TotalSeconds, not the "s" component: "s" wraps at 60 and hides whole minutes.
+        var delay = span.TotalSeconds.ToString("0.000", CultureInfo.InvariantCulture).Replace('.', ',');
         return delay;
     }
 
