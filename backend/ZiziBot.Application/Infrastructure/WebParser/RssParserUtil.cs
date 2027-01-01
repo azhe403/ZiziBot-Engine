@@ -137,6 +137,48 @@ public static class RssParserUtil
         return FeedReader.ReadFromString(body);
     }
 
+    /// <summary>
+    /// True when the URL answers successfully, but what it answers cannot be parsed as a feed.
+    /// False for a readable feed, and for a timeout, network or HTTP status failure.
+    /// </summary>
+    public static async Task<bool> IsUnparsableFeedAsync(this string url)
+    {
+        try
+        {
+            await ReadRssCandidateAsync(url);
+            return false;
+        }
+        catch (Exception e)
+        {
+            return e is not HttpRequestException && !e.IsTransientRssError();
+        }
+    }
+
+    /// <summary>
+    /// Form of a feed URL to tell whether two of them are the same subscription. It is not meant to be fetched.
+    /// Scheme, host case and trailing slash are ignored, and a GitHub releases or commits page equals its .atom feed.
+    /// </summary>
+    public static string ToSubscriptionKey(this string url)
+    {
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+            return url.Trim().TrimEnd('/');
+
+        var host = uri.IsDefaultPort ? uri.Host.ToLowerInvariant() : $"{uri.Host.ToLowerInvariant()}:{uri.Port}";
+        var path = uri.AbsolutePath.TrimEnd('/');
+
+        if (host is "github.com" or "www.github.com")
+        {
+            host = "github.com";
+            // Owner and repository names are not case-sensitive
+            path = path.ToLowerInvariant();
+
+            if ((path.Contains("/releases") || path.Contains("/commits")) && path.EndsWith(".atom"))
+                path = path[..^".atom".Length];
+        }
+
+        return host + path + uri.Query;
+    }
+
     public static bool IsTransientRssError(this Exception e)
     {
         return e switch

@@ -1,4 +1,5 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using System.Collections.Concurrent;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using ZiziBot.Application.Features.Hangfire;
 
@@ -26,13 +27,13 @@ public class RegisterRssJobAllUseCase(
                 .Where(x => x.Status != EventStatus.Deleted)
                 .ToListAsync();
 
-            rssSettingsAll.ForEach(entity =>
+            // Every save here is a single write, more than one needs a transaction which a standalone MongoDB server rejects
+            foreach (var entity in rssSettingsAll)
             {
                 entity.LastErrorMessage = string.Empty;
                 entity.Status = EventStatus.Complete;
-            });
-
-            await dataFacade.MongoDb.SaveChangesAsync();
+                await dataFacade.MongoDb.SaveChangesAsync();
+            }
         }
 
         HangfireUtil.RemoveRssJobs();
@@ -43,14 +44,21 @@ public class RegisterRssJobAllUseCase(
 
         logger.LogInformation("Registering RSS Jobs. Count: {Count}", rssSettings.Count);
 
+        // Applied to the entities one by one after the parallel part, so every save is a single write
+        var changes = new ConcurrentQueue<Action>();
+
         await rssSettings.ParallelForEachAsync(async rss =>
         {
-            var rssUrl = rss.OriginalRssUrl ?? string.Empty;
+            // RssUrl is the feed which is actually read, OriginalRssUrl can be a page which is not a feed
+            var rssUrl = string.IsNullOrWhiteSpace(rss.RssUrl) ? rss.OriginalRssUrl ?? string.Empty : rss.RssUrl;
 
             try
             {
                 var jobId = await StringUtil.GenerateRssKeyAsync();
-                var newRssUrl = rssUrl.IsGithubReleaseUrl() ? rssUrl : await rssUrl.DetectRss(throwIfError: true);
+
+                // A GitHub releases feed is not detected, it has no article until the first release
+                var isGithubReleaseFeed = rssUrl.IsGithubReleaseUrl() && rssUrl.TrimEnd('/').EndsWith(".atom");
+                var newRssUrl = isGithubReleaseFeed ? rssUrl : await rssUrl.DetectRss(throwIfError: true);
 
                 await registerRssJobUrlUseCase.Handle(new RegisterRssJobUrlRequest() {
                     ChatId = rss.ChatId,
@@ -59,29 +67,39 @@ public class RegisterRssJobAllUseCase(
                     JobId = jobId
                 });
 
-                rss.RssUrl = newRssUrl;
-                rss.CronJobId = jobId;
-                rss.TransactionId = transactionId;
+                changes.Enqueue(() =>
+                {
+                    rss.RssUrl = newRssUrl;
+                    rss.CronJobId = jobId;
+                    rss.TransactionId = transactionId;
+                });
             }
             catch (Exception e) when (e.IsTransientRssError())
             {
                 // Keep the subscription active; the hourly RssRefresh job retries it on the next run.
-                rss.LastErrorMessage = e.Message;
+                changes.Enqueue(() => rss.LastErrorMessage = e.Message);
 
                 logger.LogWarning(e, "Transient error registering RSS Job, will retry on next run. RssUrl: {RssUrl}, ChatId: {ChatId}, ThreadId: {ThreadId}. Message: {Message}",
                     rssUrl, rss.ChatId, rss.ThreadId, e.Message);
             }
             catch (Exception e)
             {
-                rss.Status = EventStatus.Inactive;
-                rss.LastErrorMessage = e.Message;
+                changes.Enqueue(() =>
+                {
+                    rss.Status = EventStatus.Inactive;
+                    rss.LastErrorMessage = e.Message;
+                });
 
                 logger.LogWarning("Error registering RSS Job. RssUrl: {RssUrl}, ChatId: {ChatId}, ThreadId: {ThreadId}. Message: {Message}",
                     rssUrl, rss.ChatId, rss.ThreadId, e.Message);
             }
         });
 
-        await dataFacade.MongoDb.SaveChangesAsync();
+        foreach (var change in changes)
+        {
+            change();
+            await dataFacade.MongoDb.SaveChangesAsync();
+        }
 
         return true;
     }

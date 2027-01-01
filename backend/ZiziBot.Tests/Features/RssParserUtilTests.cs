@@ -62,6 +62,18 @@ public class RssParserUtilTests
         exception.IsTransientRssError().ShouldBe(isTransient);
     }
 
+    [Theory]
+    [InlineData("https://github.com/dbeaver/dbeaver/releases", "https://github.com/dbeaver/dbeaver/releases.atom", true)]
+    [InlineData("https://github.com/DBeaver/dbeaver/releases/", "http://github.com/dbeaver/dbeaver/releases", true)]
+    [InlineData("https://Example.com/blog/feed/", "https://example.com/blog/feed", true)]
+    [InlineData("https://example.com/blog/Feed", "https://example.com/blog/feed", false)]
+    [InlineData("https://example.com/?feed=rss", "https://example.com/?feed=atom", false)]
+    [InlineData("https://github.com/dbeaver/dbeaver/releases", "https://github.com/dbeaver/dbeaver/commits", false)]
+    public void ToSubscriptionKey_ComparesFeedUrls(string first, string second, bool isSame)
+    {
+        (first.ToSubscriptionKey() == second.ToSubscriptionKey()).ShouldBe(isSame);
+    }
+
     [Fact]
     public async Task DetectRss_Http503_IsTransient_AndRetries()
     {

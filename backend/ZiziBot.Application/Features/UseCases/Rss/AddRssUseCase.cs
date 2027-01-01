@@ -1,5 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.Logging;
 using ZiziBot.Application.Infrastructure.Database.MongoDb.Entities;
 
 namespace ZiziBot.Application.Features.UseCases.Rss;
@@ -22,21 +21,29 @@ public class AddRssUseCase(
     {
         logger.LogInformation("Detecting RSS: {Rss}", request.Url);
 
-        var rssUrl = await request.Url.DetectRss();
+        var rssUrl = request.Url;
+        var isDetected = false;
 
-        var rssSetting = await dataFacade.MongoDb.RssSetting
-            .Where(entity => entity.RssUrl == rssUrl)
-            .Where(entity => entity.ChatId == request.ChatId)
-            .Where(entity => entity.ThreadId == request.ThreadId)
-            .Where(entity => entity.Status == EventStatus.Complete)
-            .FirstOrDefaultAsync();
+        try
+        {
+            rssUrl = await request.Url.DetectRss(throwIfError: true);
+            isDetected = true;
+        }
+        catch (Exception e)
+        {
+            logger.LogWarning("Could not detect RSS: {Rss}. Message: {Message}", request.Url, e.Message);
+        }
 
-        var uniqueId = await StringUtil.GenerateRssKeyAsync();
+        var rssSetting = await dataFacade.Rss.FindSubscription(request.ChatId, request.ThreadId, request.Url, rssUrl);
+        var uniqueId = rssSetting?.CronJobId;
+
+        if (string.IsNullOrEmpty(uniqueId))
+            uniqueId = await StringUtil.GenerateRssKeyAsync();
 
         if (rssSetting == null)
         {
             logger.LogDebug("Adding RSS: {Rss}", rssUrl);
-            var create = dataFacade.MongoDb.RssSetting.Add(new RssSettingEntity {
+            dataFacade.MongoDb.RssSetting.Add(new RssSettingEntity {
                 ChatId = request.ChatId,
                 RssUrl = rssUrl,
                 OriginalRssUrl = rssUrl,
@@ -46,11 +53,18 @@ public class AddRssUseCase(
                 Status = EventStatus.Complete
             });
         }
-
-        if (rssSetting != null)
+        else
         {
+            // Already subscribed, so the existing one is activated again with the same job.
+            // The stored URL is only replaced by one that is known to be readable.
+            if (isDetected)
+                rssSetting.RssUrl = rssUrl;
+            else
+                rssUrl = rssSetting.RssUrl;
+
             rssSetting.CronJobId = uniqueId;
-            rssSetting.OriginalRssUrl = rssUrl;
+            rssSetting.Status = EventStatus.Complete;
+            rssSetting.LastErrorMessage = string.Empty;
         }
 
         await serviceFacade.JobService.Register(request.ChatId, request.ThreadId, rssUrl, uniqueId, true);

@@ -14,6 +14,7 @@ using ZiziBot.Application.Common.Types;
 using ZiziBot.Application.Infrastructure.Database.MongoDb;
 using ZiziBot.Application.Infrastructure.Database.MongoDb.Entities;
 using ZiziBot.Application.Features.Hangfire;
+using ZiziBot.Application.Infrastructure.WebParser;
 
 namespace ZiziBot.Application.Features.UseCases.Rss;
 
@@ -24,6 +25,7 @@ public sealed class FetchRssUseCase(
     FeatureFlagRepository featureFlagRepository,
     RssRepository rssRepository,
     ReadRssUseCase readRssUseCase,
+    RegisterRssJobUrlUseCase registerRssJobUrlUseCase,
     TelegramBotClientFactory telegramBotClientFactory
 )
 {
@@ -40,7 +42,25 @@ public sealed class FetchRssUseCase(
         try
         {
             var botClient = telegramBotClientFactory.Create(botSettings.Token);
-            var feed = await readRssUseCase.Handle(rssUrl);
+            ReadRssResponse feed;
+
+            try
+            {
+                feed = await readRssUseCase.Handle(rssUrl);
+            }
+            catch (Exception exception) when (!exception.IsTransientRssError())
+            {
+                var readableUrl = await FindReadableFeed(rssUrl);
+
+                if (readableUrl == null)
+                    throw;
+
+                logger.LogInformation("RSS Url changed for ChatId: {ChatId}. From: {Url} To: {NewUrl}", chatId, rssUrl, readableUrl);
+                await ChangeFeedUrl(chatId, threadId, rssUrl, readableUrl);
+
+                rssUrl = readableUrl;
+                feed = await readRssUseCase.Handle(rssUrl);
+            }
 
             if (feed.Items.IsEmpty())
             {
@@ -195,6 +215,50 @@ public sealed class FetchRssUseCase(
         await mongoDbContext.SaveChangesAsync();
 
         return true;
+    }
+
+    // Only for a feed which cannot be parsed, such as a releases page stored as the feed URL
+    private async Task<string?> FindReadableFeed(string rssUrl)
+    {
+        if (!await rssUrl.IsUnparsableFeedAsync())
+            return null;
+
+        try
+        {
+            var detected = await rssUrl.DetectRss(throwIfError: true);
+            return detected == rssUrl ? null : detected;
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning("No readable feed found for Url: {Url}. Reason: {Message}", rssUrl, exception.Message);
+            return null;
+        }
+    }
+
+    // OriginalRssUrl is kept as it was. History is matched by article link, so sent articles stay sent.
+    private async Task ChangeFeedUrl(long chatId, int? threadId, string rssUrl, string newRssUrl)
+    {
+        var settings = await mongoDbContext.RssSetting
+            .Where(entity => entity.ChatId == chatId)
+            .Where(entity => entity.RssUrl == rssUrl)
+            .Where(entity => entity.Status != EventStatus.Deleted)
+            .ToListAsync();
+
+        foreach (var setting in settings.Where(entity => (entity.ThreadId ?? 0) == (threadId ?? 0)))
+        {
+            setting.RssUrl = newRssUrl;
+            await mongoDbContext.SaveChangesAsync();
+
+            if (setting.Status != EventStatus.Complete || string.IsNullOrEmpty(setting.CronJobId))
+                continue;
+
+            await registerRssJobUrlUseCase.Handle(new RegisterRssJobUrlRequest {
+                ChatId = chatId,
+                ThreadId = setting.ThreadId,
+                Url = newRssUrl,
+                JobId = setting.CronJobId
+            });
+        }
     }
 
     // The unique index on _id makes the insert atomic, which also holds on a standalone MongoDB server

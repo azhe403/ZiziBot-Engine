@@ -5,6 +5,9 @@ using System.Net.Sockets;
 using System.Text;
 using CacheTower;
 using CacheTower.Providers.Memory;
+using Hangfire;
+using Hangfire.InMemory;
+using Hangfire.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -24,6 +27,7 @@ using ZiziBot.Application.Infrastructure.Database.MongoDb.Entities;
 using ZiziBot.Application.Infrastructure.Database.Repository;
 using ZiziBot.Application.Infrastructure.Database.Service;
 using ZiziBot.Application.Services;
+using ZiziBot.Application.Services.Facades;
 using Environment = System.Environment;
 
 namespace ZiziBot.Tests.UseCase;
@@ -36,6 +40,9 @@ public class FetchRssUseCaseTests : IAsyncLifetime
 {
     private const long ChatId = -100123;
 
+    // The static RecurringJob keeps the storage it saw first, so every test shares this one
+    private static readonly InMemoryStorage JobStore = new();
+
     private static readonly string? MongoServer = Environment.GetEnvironmentVariable("RSS_TEST_MONGODB_CONNECTION_STRING");
 
     private readonly string _dbName = $"rss_test_{Guid.NewGuid():N}";
@@ -46,12 +53,15 @@ public class FetchRssUseCaseTests : IAsyncLifetime
     private bool _failHistorySave;
     private string _feedTitle = "Feed";
     private Func<Task>? _beforeHistorySave;
+    private readonly List<string> _requestedPaths = [];
 
     public async ValueTask InitializeAsync()
     {
         // MongoDbContext refuses to be created without it, the tests never connect to this address
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(Env.MONGODB_CONNECTION_STRING)))
             Environment.SetEnvironmentVariable(Env.MONGODB_CONNECTION_STRING, "mongodb://localhost:1/unused");
+
+        JobStorage.Current = JobStore;
 
         var port = GetFreePort();
         _feedUrl = $"http://127.0.0.1:{port}/feed";
@@ -414,10 +424,178 @@ public class FetchRssUseCaseTests : IAsyncLifetime
         setting.Status.ShouldBe(EventStatus.InProgress);
     }
 
+    // "/page" answers with an HTML page, its feed is at "/page/feed", like a releases page and its .atom feed
+    [Fact]
+    public async Task UnparsableFeed_IsReplacedByTheDetectedFeed_AndRead()
+    {
+        var jobId = await ReplaceSubscription(Url("/page"));
+
+        await RunJob(Url("/page"));
+
+        _telegram.Sent.Count.ShouldBe(1);
+
+        var setting = await SingleSetting();
+        setting.RssUrl.ShouldBe(Url("/page/feed"));
+        setting.OriginalRssUrl.ShouldBe(Url("/page"));
+        setting.Status.ShouldBe(EventStatus.Complete);
+        setting.LastSuccessDate.ShouldNotBeNull();
+        JobUrl(jobId).ShouldBe(Url("/page/feed"));
+    }
+
+    [Fact]
+    public async Task ChangedFeedUrl_DoesNotResendArticles()
+    {
+        await RunJob();
+        await ReplaceSubscription(Url("/page"));
+
+        await RunJob(Url("/page"));
+
+        (await SingleSetting()).RssUrl.ShouldBe(Url("/page/feed"));
+        _telegram.Sent.Count.ShouldBe(1);
+    }
+
+    [Theory]
+    [InlineData("/busy")]
+    [InlineData("/broken")]
+    [InlineData("/missing")]
+    public async Task HttpFailure_DoesNotDetectAnotherFeed(string path)
+    {
+        await ReplaceSubscription(Url(path));
+
+        await Ignoring(() => RunJob(Url(path)));
+
+        _requestedPaths.ShouldAllBe(x => x == path);
+        (await SingleSetting()).RssUrl.ShouldBe(Url(path));
+        _telegram.Sent.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task UnparsableFeed_WithoutAnyReadableFeed_KeepsItsUrl_AndDetectsOnce()
+    {
+        await ReplaceSubscription(Url("/html"));
+
+        await RunJob(Url("/html"));
+
+        // Detection stops after one round, none of the candidates can be fixed by retrying
+        _requestedPaths.Count(x => x == "/html/feed").ShouldBe(1);
+        var setting = await SingleSetting();
+        setting.RssUrl.ShouldBe(Url("/html"));
+        setting.Status.ShouldBe(EventStatus.InProgress);
+    }
+
+    [Fact]
+    public async Task Refresh_RegistersTheStoredFeedUrl_NotTheOriginalPage()
+    {
+        await ReplaceSubscription(Url("/feed"), originalUrl: Url("/html"));
+        await AddSubscription(Url("/page"), originalUrl: Url("/page"), status: EventStatus.InProgress);
+
+        await using var db = CreateDb();
+        var useCase = new RegisterRssJobAllUseCase(
+            NullLogger<RegisterRssJobAllUseCase>.Instance,
+            new RegisterRssJobUrlUseCase(NullLogger<RegisterRssJobUrlUseCase>.Instance, null!),
+            CreateDataFacade(db),
+            null!
+        );
+
+        await useCase.Handle(new ZiziBot.Application.Features.UseCases.Rss.RegisterRssJobAllRequest { ResetStatus = true });
+
+        await using var check = CreateDb();
+        var settings = await check.RssSetting.AsNoTracking().ToListAsync(TestContext.Current.CancellationToken);
+        settings.ShouldAllBe(x => x.Status == EventStatus.Complete);
+
+        var readable = settings.Single(x => x.OriginalRssUrl == Url("/html"));
+        readable.RssUrl.ShouldBe(Url("/feed"));
+        JobUrl(readable.CronJobId!).ShouldBe(Url("/feed"));
+
+        var healed = settings.Single(x => x.OriginalRssUrl == Url("/page"));
+        healed.RssUrl.ShouldBe(Url("/page/feed"));
+        JobUrl(healed.CronJobId!).ShouldBe(Url("/page/feed"));
+    }
+
+    [Theory]
+    [InlineData("/page", EventStatus.Complete)]
+    [InlineData("/page", EventStatus.InProgress)]
+    [InlineData("/page/feed", EventStatus.InProgress)]
+    [InlineData("/page/feed/", EventStatus.Inactive)]
+    public async Task AddingAnExistingSubscription_DoesNotCreateAnother(string input, EventStatus status)
+    {
+        var jobId = await ReplaceSubscription(Url("/page/feed"), originalUrl: Url("/page"), status: status);
+
+        var result = await AddRss(Url(input), threadId: 0);
+
+        var setting = await SingleSetting();
+        setting.Status.ShouldBe(EventStatus.Complete);
+        setting.CronJobId.ShouldBe(jobId);
+        setting.OriginalRssUrl.ShouldBe(Url("/page"));
+        setting.RssUrl.ShouldBe(result);
+        JobUrl(jobId).ShouldBe(result);
+    }
+
+    [Fact]
+    public async Task AddingTheSameFeed_ToAnotherThread_CreatesASubscription()
+    {
+        await AddRss(Url("/feed"), threadId: 5);
+
+        await using var db = CreateDb();
+        (await db.RssSetting.CountAsync(TestContext.Current.CancellationToken)).ShouldBe(2);
+    }
+
+    private string Url(string path) => new Uri(new Uri(_feedUrl), path).ToString();
+
+    private async Task<string> ReplaceSubscription(string url, string? originalUrl = null, EventStatus status = EventStatus.Complete)
+    {
+        await using var db = CreateDb();
+        var setting = await db.RssSetting.SingleAsync(TestContext.Current.CancellationToken);
+        setting.RssUrl = url;
+        setting.OriginalRssUrl = originalUrl ?? url;
+        setting.Status = status;
+        setting.CronJobId = $"RSS:{Guid.NewGuid():N}";
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        return setting.CronJobId;
+    }
+
+    private async Task AddSubscription(string url, string originalUrl, EventStatus status)
+    {
+        await using var db = CreateDb();
+        db.RssSetting.Add(new RssSettingEntity { Id = ObjectId.GenerateNewId(), ChatId = ChatId, ThreadId = 0, RssUrl = url, OriginalRssUrl = originalUrl, Status = status });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+    }
+
+    private async Task<RssSettingEntity> SingleSetting()
+    {
+        await using var db = CreateDb();
+        return await db.RssSetting.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static string? JobUrl(string jobId)
+    {
+        using var connection = JobStore.GetConnection();
+        var job = connection.GetRecurringJobs().Single(x => x.Id == jobId).Job;
+
+        return job.Args.OfType<string>().Single();
+    }
+
+    private async Task<string> AddRss(string url, int threadId)
+    {
+        await using var db = CreateDb();
+        var serviceFacade = new ServiceFacade(null!, null!, null!, new JobService(NullLogger<JobService>.Instance),
+            null!, null!, null!, null!, null!, null!, null!, null!, null!, null!);
+
+        var useCase = new AddRssUseCase(NullLogger<AddRssUseCase>.Instance, CreateDataFacade(db), serviceFacade);
+
+        return await useCase.Handle(new AddRssParam { ChatId = ChatId, ThreadId = threadId, Url = url });
+    }
+
+    private static DataFacade CreateDataFacade(TestDbContext db) =>
+        new(null!, db, null!, null!, null!, null!, null!, null!, new RssRepository(db), null!, null!, null!);
+
     private Task RunJob() => RunJob(threadId: 0);
 
+    private Task RunJob(string url) => RunJob(threadId: 0, url);
+
     // Every Hangfire run gets its own scope, so every run here gets its own DbContext and cache
-    private async Task RunJob(int threadId)
+    private async Task RunJob(int threadId, string? url = null)
     {
         await using var db = CreateDb();
         using var fusionCache = new FusionCache(new FusionCacheOptions());
@@ -432,10 +610,11 @@ public class FetchRssUseCaseTests : IAsyncLifetime
             flags,
             new RssRepository(db),
             new ReadRssUseCase(NullLogger<ReadRssUseCase>.Instance, cache, db, null!, flags, null!),
+            new RegisterRssJobUrlUseCase(NullLogger<RegisterRssJobUrlUseCase>.Instance, null!),
             new FakeTelegramFactory(_telegram)
         );
 
-        await useCase.Handle(ChatId, threadId, _feedUrl);
+        await useCase.Handle(ChatId, threadId, url ?? _feedUrl);
     }
 
     // Hangfire logs a failing job and runs it again later
@@ -472,6 +651,31 @@ public class FetchRssUseCaseTests : IAsyncLifetime
             catch (Exception)
             {
                 return;
+            }
+
+            var path = context.Request.Url!.AbsolutePath;
+            _requestedPaths.Add(path);
+
+            var status = path.Split('/')[1] switch {
+                "busy" => 429,
+                "broken" => 503,
+                "missing" => 404,
+                _ => 200
+            };
+
+            if (status != 200)
+            {
+                context.Response.StatusCode = status;
+                context.Response.Close();
+                continue;
+            }
+
+            if (path == "/page" || path.StartsWith("/html"))
+            {
+                context.Response.ContentType = "text/html";
+                await context.Response.OutputStream.WriteAsync("<!DOCTYPE html><html><head><meta charset></head><body></body></html>"u8.ToArray());
+                context.Response.Close();
+                continue;
             }
 
             var items = Enumerable.Range(1, _articleCount).Reverse().Select(i =>

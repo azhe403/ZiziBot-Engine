@@ -1,6 +1,5 @@
 ﻿using FluentValidation;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 using ZiziBot.Application.Infrastructure.Database.MongoDb.Entities;
 
 namespace ZiziBot.Application.Features.Handlers.RestApis.Rss;
@@ -40,11 +39,7 @@ public class SaveRssHandler(
             return response.BadRequest($"Kamu tidak mempunyai akses ke ChatId: {request.Body.ChatId}");
         }
 
-        var rss = await dataFacade.MongoDb.RssSetting
-            .Where(entity => entity.ChatId == request.Body.ChatId)
-            .Where(entity => entity.RssUrl == request.Body.Url)
-            .Where(entity => entity.Status == EventStatus.Complete)
-            .FirstOrDefaultAsync(cancellationToken: cancellationToken);
+        var rss = await dataFacade.Rss.FindSubscription(request.Body.ChatId, null, request.Body.Url);
 
         if (rss == null)
         {
@@ -53,6 +48,10 @@ public class SaveRssHandler(
                 ChatId = request.Body.ChatId,
                 Status = EventStatus.Complete
             });
+        }
+        else
+        {
+            rss.Status = EventStatus.Complete;
         }
 
         await dataFacade.MongoDb.SaveChangesAsync(cancellationToken);
